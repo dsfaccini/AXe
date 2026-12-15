@@ -24,6 +24,8 @@ enum SelectedVideoStream {
         let simulator = try await DeviceState.bootedSimulator(udid: udid,
             logger: AxeLogger(debugLogging: false, writeToStdErr: true))
         try Task.checkCancellation()
+        let frameInterval = 1 / Double(fps)
+        var frameStarted = ProcessInfo.processInfo.systemUptime
         guard let first = try await owner.capture(simulator: simulator, screenID: screenID,
             screenUUID: screenUUID, expectedBoot: expectedBoot, initial: nil) else {
             throw CLIError(errorDescription: "Stream stopped before a complete selected frame", code: .captureFailed)
@@ -59,9 +61,10 @@ enum SelectedVideoStream {
                 count += 1
                 _ = try await diagnosticOutput.write(Data("Selected stream completed frames: \(count)\n".utf8))
                 guard !owner.stopRequested else { break }
-                let remaining = 1 / Double(fps) - (ProcessInfo.processInfo.systemUptime - now)
+                let remaining = frameInterval - (ProcessInfo.processInfo.systemUptime - frameStarted)
                 if remaining > 0 { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) }
                 guard !owner.stopRequested else { break }
+                frameStarted = ProcessInfo.processInfo.systemUptime
                 guard let next = try await owner.capture(simulator: simulator, screenID: screenID,
                     screenUUID: screenUUID, expectedBoot: initial.bootIdentity, initial: initial) else { break }
                 guard next.pixelWidth == first.pixelWidth, next.pixelHeight == first.pixelHeight else {

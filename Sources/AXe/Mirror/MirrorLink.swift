@@ -272,6 +272,7 @@ final class MirrorLink: @unchecked Sendable {
                     self.control?.finish(); self.control = nil
                     self.video?.finish(); self.video = nil
                     self.videoSend = nil
+                    self.backlog = 0
                     return true
                 }
                 if wasCurrent { self.onClosed?() }
@@ -306,7 +307,7 @@ final class MirrorLink: @unchecked Sendable {
     /// go to the new stream; the caller must make the first of them a keyframe.
     func restartVideo() {
         lock.lock()
-        guard let connection else { lock.unlock(); return }
+        guard stopped == nil, let connection else { lock.unlock(); return }
         video?.finish()
         videoNumber += 1
         let number = videoNumber
@@ -321,7 +322,7 @@ final class MirrorLink: @unchecked Sendable {
             do {
                 let stream = try await connection.openUni()
                 let current = self.lock.withLock { () -> Bool in
-                    let current = number == self.videoNumber
+                    let current = self.stopped == nil && self.connection === connection && number == self.videoNumber
                     if current { self.videoSend = stream }
                     return current
                 }
@@ -331,9 +332,26 @@ final class MirrorLink: @unchecked Sendable {
                 try await stream.writeAll(buf: head)
                 for await chunk in data {
                     try await stream.writeAll(buf: chunk)
-                    self.lock.withLock { if number == self.videoNumber { self.backlog -= 1 } }
+                    self.lock.withLock {
+                        if self.connection === connection, number == self.videoNumber { self.backlog -= 1 }
+                    }
                 }
-            } catch {}
+            } catch {
+                self.queue.async {
+                    let failed = self.lock.withLock {
+                        guard self.stopped == nil, self.connection === connection, number == self.videoNumber else { return false }
+                        self.video?.finish()
+                        self.video = nil
+                        self.videoSend = nil
+                        self.backlog = 0
+                        return true
+                    }
+                    guard failed else { return }
+                    self.onNote?("video stream \(number) failed: \(error)")
+                    // Reconnect through the normal viewer handshake so the replacement starts with a keyframe.
+                    try? connection.close(errorCode: MirrorClose.internalError, reason: Data("video stream failed".utf8))
+                }
+            }
         }
     }
 

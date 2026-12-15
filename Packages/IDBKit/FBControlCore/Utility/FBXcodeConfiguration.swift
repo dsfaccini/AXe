@@ -12,9 +12,14 @@ public class FBXcodeConfiguration: NSObject {
 
   // MARK: Public Properties
 
-  @objc public static let developerDirectory: String = {
-    (try? FBXcodeDirectory.resolveDeveloperDirectory()) ?? ""
-  }()
+  private static let developerDirectoryResolution = Result { try FBXcodeDirectory.resolveDeveloperDirectory() }
+
+  /// The installation this process uses to load Xcode frameworks.
+  public static func resolveDeveloperDirectory() throws -> String {
+    try developerDirectoryResolution.get()
+  }
+
+  @objc public static let developerDirectory: String = (try? resolveDeveloperDirectory()) ?? ""
 
   @objc public static let contentsDirectory: String = {
     (developerDirectory as NSString).deletingLastPathComponent

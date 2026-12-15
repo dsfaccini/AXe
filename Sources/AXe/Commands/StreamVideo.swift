@@ -162,16 +162,25 @@ struct StreamVideo: AsyncParsableCommand {
         FileHandle.standardError.write(Data("Format: \(format.rawValue), FPS: \(fps), Quality: \(quality), Scale: \(scale)\n".utf8))
         FileHandle.standardError.write(Data("Press Ctrl+C to stop streaming\n".utf8))
 
-        let frameInterval = 1.0 / Double(fps)
-        // RFC 2046: the declared boundary has no hyphens; each part starts with two.
-        let mjpegBoundary = "--\(SelectedStreamFrame.boundary)"
-        let destination = FileHandle.standardOutput
-
-        if format == .mjpeg {
-            let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=\(SelectedStreamFrame.boundary)\r\n\r\n"
-            destination.write(Data(header.utf8))
+        let destination = try await SelectedStreamOutput(descriptor: STDOUT_FILENO)
+        do {
+            try await writeCompressedFrames(to: destination, from: simulator, format: format,
+                cancellationFlag: cancellationFlag)
+        } catch {
+            do { try await destination.restore() }
+            catch let restorationError {
+                throw CLIError(errorDescription: "Stream failed: \(error.localizedDescription); descriptor restoration failed: \(restorationError.localizedDescription)", code: .outputFailed)
+            }
+            throw error
         }
+        try await destination.restore()
+    }
 
+    private func writeCompressedFrames(to destination: SelectedStreamOutput, from simulator: FBSimulator,
+        format: OutputFormat, cancellationFlag: CancellationFlag) async throws {
+        guard try await destination.write(SelectedStreamFrame.header(format),
+            stopRequested: { SignalObserver.lastReceivedSignal != nil }) else { return }
+        let frameInterval = 1.0 / Double(fps)
         var frameCount: UInt64 = 0
         let startTime = Date()
 
@@ -185,26 +194,19 @@ struct StreamVideo: AsyncParsableCommand {
 
             let frameStartTime = Date()
 
+            let jpeg: Data?
             do {
-                let screenshotData = try await VideoFrameUtilities.captureScreenshotData(from: simulator)
-                let processedData = try await VideoFrameUtilities.processJPEGData(screenshotData, scale: scale, quality: quality)
-
-                switch format {
-                case .mjpeg:
-                    let frameHeader = "\(mjpegBoundary)\r\nContent-Type: image/jpeg\r\nContent-Length: \(processedData.count)\r\n\r\n"
-                    destination.write(Data(frameHeader.utf8))
-                    destination.write(processedData)
-                    destination.write(Data("\r\n".utf8))
-                case .raw:
-                    var length = UInt32(processedData.count).bigEndian
-                    destination.write(Data(bytes: &length, count: 4))
-                    destination.write(processedData)
-                case .ffmpeg:
-                    destination.write(processedData)
-                case .bgra, .h264:
-                    break
-                }
-
+                let image = try await VideoFrameUtilities.captureScreenshotImage(from: simulator)
+                jpeg = try VideoFrameUtilities.encodeJPEG(image, scale: scale, quality: quality)
+            } catch is CancellationError {
+                break
+            } catch {
+                jpeg = nil
+                FileHandle.standardError.write(Data("Error capturing frame: \(error.localizedDescription)\n".utf8))
+            }
+            if let jpeg {
+                let packet = try SelectedStreamFrame.jpegPacket(jpeg, format: format)
+                guard try await destination.write(packet, stopRequested: { SignalObserver.lastReceivedSignal != nil }) else { break }
                 frameCount += 1
 
                 if frameCount % UInt64(max(1, fps)) == 0 {
@@ -214,8 +216,6 @@ struct StreamVideo: AsyncParsableCommand {
                         FileHandle.standardError.write(Data(String(format: "Captured %llu frames (%.1f FPS actual)\n", frameCount, actualFPS).utf8))
                     }
                 }
-            } catch {
-                FileHandle.standardError.write(Data("Error capturing frame: \(error.localizedDescription)\n".utf8))
             }
 
             let elapsed = Date().timeIntervalSince(frameStartTime)
@@ -225,9 +225,7 @@ struct StreamVideo: AsyncParsableCommand {
             }
         }
 
-        if format == .mjpeg {
-            destination.write(Data("\(mjpegBoundary)--\r\n".utf8))
-        }
+        _ = try await destination.write(SelectedStreamFrame.trailer(format))
 
         let elapsed = Date().timeIntervalSince(startTime)
         if frameCount > 0 && elapsed > 0 {

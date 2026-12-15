@@ -80,7 +80,7 @@ enum LitScreenVideoRecording {
         let recorder = try H264StreamRecorder(outputURL: outputURL, width: dimensions.width, height: dimensions.height,
                                               fps: fps, quality: quality)
         defer { recorder.invalidate() }
-        try await recorder.appendSelected(image: first, presentationTime: .zero, aspectFit: true)
+        try await recorder.append(image: first, presentationTime: .zero, aspectFit: true)
 
         let started = ProcessInfo.processInfo.systemUptime
         let interval = 1.0 / Double(fps)
@@ -93,7 +93,7 @@ enum LitScreenVideoRecording {
             if let image = await frame() {
                 var time = CMTime(seconds: ProcessInfo.processInfo.systemUptime - started, preferredTimescale: 600)
                 if time <= last { time = CMTimeAdd(last, CMTime(value: 1, timescale: 600)) }
-                try await recorder.appendSelected(image: image, presentationTime: time, aspectFit: true)
+                try await recorder.append(image: image, presentationTime: time, aspectFit: true)
                 last = time
                 frames += 1
                 if frames - logged >= Int64(fps) {

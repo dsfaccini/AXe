@@ -64,7 +64,8 @@ extension AgentModeController {
         }
         if unchanged.allSatisfy({ $0 != nil }) { return unchanged.compactMap { $0 } }
         var previousFrames: [CGRect]?
-        for _ in 0..<4 {
+        let readLimit = 4
+        for read in 1...readLimit {
             var frames: [CGRect] = []
             var moved: [AgentBatchStep] = []
             for step in steps {
@@ -77,6 +78,7 @@ extension AgentModeController {
                 moved.append(rebound)
             }
             if previousFrames == frames { return moved }
+            guard read < readLimit else { break }
             previousFrames = frames
             guard (try? await PhaseTimer.measure("agent.reboundPause") { try await Task.sleep(for: .milliseconds(150)) }) != nil,
                   let next = await refreshTable(context: stored.context, pid: stored.expectedPID) else { return nil }

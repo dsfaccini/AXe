@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
-/// Selected framing only. Legacy StreamVideo framing remains unchanged.
+/// Encodes selected frames and provides the wire framing for compressed stdout streams.
 enum SelectedStreamFrame {
     static let boundary = "mjpegstream"
     struct Encoded {
@@ -56,7 +56,11 @@ enum SelectedStreamFrame {
             }
             return Encoded(bytes: pixels, width: width, height: height)
         }
-        let jpeg = try await VideoFrameUtilities.processJPEGData(png, scale: scale, quality: quality)
+        let jpeg = try VideoFrameUtilities.encodeJPEG(image, scale: scale, quality: quality)
+        return Encoded(bytes: try jpegPacket(jpeg, format: format), width: width, height: height)
+    }
+
+    static func jpegPacket(_ jpeg: Data, format: StreamVideo.OutputFormat) throws -> Data {
         var bytes: Data
         switch format {
         case .mjpeg:
@@ -65,7 +69,7 @@ enum SelectedStreamFrame {
             bytes.append(Data("\r\n".utf8))
         case .raw:
             guard let length = UInt32(exactly: jpeg.count) else {
-                throw CLIError(errorDescription: "Selected JPEG exceeds the raw frame length field", code: .captureFailed)
+                throw CLIError(errorDescription: "JPEG exceeds the raw frame length field", code: .captureFailed)
             }
             var lengthBE = length.bigEndian
             bytes = Data(bytes: &lengthBE, count: 4)
@@ -78,6 +82,6 @@ enum SelectedStreamFrame {
         case .bgra:
             throw CLIError(errorDescription: "Unexpected selected BGRA encoding branch", code: .captureFailed)
         }
-        return Encoded(bytes: bytes, width: width, height: height)
+        return bytes
     }
 }

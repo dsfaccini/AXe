@@ -30,6 +30,8 @@ enum SelectedVideoRecording {
         // No final file exists until successful writer completion and publication.
         defer { try? FileManager.default.removeItem(at: temporary) }
         RecordVideo.progress("Recording selected display; Ctrl+C stops and saves accepted frames.")
+        let frameInterval = 1 / Double(fps)
+        var frameStarted = ProcessInfo.processInfo.systemUptime
         guard let first = try await owner.capture(simulator: simulator, screenID: screenID,
             screenUUID: screenUUID, expectedBoot: expectedBoot, initial: nil) else {
             throw CLIError(errorDescription: "Recording stopped before a complete selected frame", code: .captureFailed)
@@ -47,13 +49,14 @@ enum SelectedVideoRecording {
         var lastPresentation = CMTime.zero
         var last = first
         var count: Int64 = 1
-        try await writer.appendSelected(image: image, presentationTime: .zero)
+        try await writer.append(image: image, presentationTime: .zero)
         RecordVideo.progress("Selected recording accepted frames: \(count)")
         while !owner.stopRequested {
             try Task.checkCancellation()
-            let remaining = 1 / Double(fps) - (ProcessInfo.processInfo.systemUptime - lastAccepted)
+            let remaining = frameInterval - (ProcessInfo.processInfo.systemUptime - frameStarted)
             if remaining > 0 { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) }
             guard !owner.stopRequested else { break }
+            frameStarted = ProcessInfo.processInfo.systemUptime
             guard let frame = try await owner.capture(simulator: simulator, screenID: screenID,
                 screenUUID: screenUUID, expectedBoot: initial.bootIdentity, initial: initial) else { break }
             guard frame.pixelWidth == first.pixelWidth, frame.pixelHeight == first.pixelHeight,
@@ -63,7 +66,7 @@ enum SelectedVideoRecording {
             lastAccepted = ProcessInfo.processInfo.systemUptime
             var time = CMTime(seconds: lastAccepted - firstAccepted, preferredTimescale: 600)
             if time <= lastPresentation { time = CMTimeAdd(lastPresentation, CMTime(value: 1, timescale: 600)) }
-            try await writer.appendSelected(image: image, presentationTime: time)
+            try await writer.append(image: image, presentationTime: time)
             lastPresentation = time
             last = frame
             count += 1

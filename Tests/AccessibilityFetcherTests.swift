@@ -379,7 +379,7 @@ struct AccessibilityFetcherTests {
         var bootstrapped = 0
         await #expect(throws: CancellationError.self) {
             _ = try await AccessibilityFetcher.readingDirectlyFirst(
-                direct: { throw CancellationError() },
+                direct: { () throws -> Data in throw CancellationError() },
                 isUsable: { _ in true },
                 bootstrapped: { bootstrapped += 1; return Data() })
         }

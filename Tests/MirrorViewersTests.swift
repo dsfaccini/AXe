@@ -107,33 +107,112 @@ struct MirrorViewersTests {
         #expect(folder?.intValue == 0o700)
     }
 
-    @Test("A host learns which of its connected viewers have been removed, and throws nobody out over a damaged file")
+    @Test("A host immediately finds viewers absent from a readable or missing list")
     func removedAmongConnected() throws {
         let viewers = store()
-        #expect(viewers.changed == nil)
+        defer { try? FileManager.default.removeItem(at: viewers.url.deletingLastPathComponent()) }
+        var revocations = MirrorViewerRevocations()
+        let known = [phone, tablet]
+        #expect(revocations.check(viewers, among: known) == .unpaired(known))
         try viewers.add(id: phone, name: "Phone")
         try viewers.add(id: tablet, name: "Tablet")
-        let written = try #require(viewers.changed)
-        #expect(viewers.removed(among: [phone, tablet]).isEmpty)
-        // `axe remote unpair` from another process: the file changes, and the phone is off the list.
-        try FileManager.default.setAttributes([.modificationDate: written.addingTimeInterval(-10)], ofItemAtPath: viewers.url.path)
-        let before = try #require(viewers.changed)
-        #expect(try MirrorViewers(url: viewers.url).remove(matching: "Phone").count == 1)
-        #expect(viewers.changed != before)
-        #expect(viewers.removed(among: [phone, tablet]) == [phone])
-        try Data("not a list".utf8).write(to: viewers.url)
-        #expect(viewers.removed(among: [phone, tablet]).isEmpty)
+        let timestamps: [FileAttributeKey: Date] = [.modificationDate: Date(timeIntervalSince1970: 1_000)]
+        try FileManager.default.setAttributes(timestamps, ofItemAtPath: viewers.url.path)
+        #expect(revocations.check(viewers, among: known) == .unpaired([]))
+        #expect(revocations.check(viewers, among: [phone, "other"]) == .unpaired(["other"]))
+        let other = MirrorViewers(url: viewers.url)
+        #expect(try other.remove(matching: "Phone").count == 1)
+        try FileManager.default.setAttributes(timestamps, ofItemAtPath: viewers.url.path)
+        #expect(revocations.check(viewers, among: known) == .unpaired([phone]))
+        #expect(try other.remove(matching: "Tablet").count == 1)
+        #expect(revocations.check(viewers, among: [tablet]) == .unpaired([tablet]))
+        try viewers.add(id: tablet, name: "Tablet")
+        try FileManager.default.removeItem(at: viewers.url)
+        #expect(revocations.check(viewers, among: [tablet]) == .unpaired([tablet]))
+    }
+
+    @Test("An unreadable list expires the grace period even if the file stays the same")
+    func unreadableListExpires() throws {
+        let viewers = store()
+        defer { try? FileManager.default.removeItem(at: viewers.url.deletingLastPathComponent()) }
+        try viewers.add(id: phone, name: "Phone")
+        try Data().write(to: viewers.url)
+        var revocations = MirrorViewerRevocations()
+        let start = ContinuousClock.now
+        let deadline = start.advanced(by: MirrorViewerRevocations.readGrace)
+        #expect(revocations.check(viewers, among: [phone], at: start) == .retry)
+        #expect(revocations.check(viewers, among: [phone], at: deadline.advanced(by: .milliseconds(-1))) == .retry)
+        #expect(revocations.check(viewers, among: [phone], at: deadline) == .unreadable)
+    }
+
+    @Test("A recovered list applies revocations immediately and resets the grace period")
+    func recoveredListResetsGrace() throws {
+        let viewers = store()
+        defer { try? FileManager.default.removeItem(at: viewers.url.deletingLastPathComponent()) }
+        try viewers.add(id: tablet, name: "Tablet")
+        let saved = try Data(contentsOf: viewers.url)
+        var revocations = MirrorViewerRevocations()
+        let start = ContinuousClock.now
+        let deadline = start.advanced(by: MirrorViewerRevocations.readGrace)
+        try Data().write(to: viewers.url)
+        #expect(revocations.check(viewers, among: [phone, tablet], at: start) == .retry)
+        try saved.write(to: viewers.url)
+        #expect(revocations.check(viewers, among: [phone, tablet], at: deadline.advanced(by: .milliseconds(-1))) == .unpaired([phone]))
+        try Data().write(to: viewers.url)
+        #expect(revocations.check(viewers, among: [tablet], at: deadline) == .retry)
     }
 
     @Test("A damaged file allows nobody and is reported, not replaced")
     func damagedFile() throws {
         let viewers = store()
+        defer { try? FileManager.default.removeItem(at: viewers.url.deletingLastPathComponent()) }
         try viewers.add(id: phone, name: "Phone")
         try Data("not a list".utf8).write(to: viewers.url)
         #expect(!viewers.allows(phone))
         #expect(throws: CLIError.self) { try viewers.all() }
         #expect(throws: CLIError.self) { try viewers.add(id: tablet, name: "Tablet") }
         #expect(try Data(contentsOf: viewers.url) == Data("not a list".utf8))
+    }
+
+    @Test("A directory at the list path is a read failure")
+    func unreadableFile() throws {
+        let viewers = store()
+        defer { try? FileManager.default.removeItem(at: viewers.url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(at: viewers.url, withIntermediateDirectories: true)
+        #expect(throws: CLIError.self) { try viewers.all() }
+        #expect(!viewers.allows(phone))
+    }
+
+    @Test("An oversized viewer list denies admission and expires the grace period")
+    func oversizedFile() throws {
+        let viewers = store()
+        defer { try? FileManager.default.removeItem(at: viewers.url.deletingLastPathComponent()) }
+        try viewers.add(id: phone, name: "Phone")
+        var list = try Data(contentsOf: viewers.url)
+        list.append(Data(repeating: 0x20, count: MirrorViewers.maximumBytes - list.count))
+        try list.write(to: viewers.url)
+        var revocations = MirrorViewerRevocations()
+        let start = ContinuousClock.now
+        #expect(viewers.allows(phone))
+        #expect(revocations.check(viewers, among: [phone], at: start) == .unpaired([]))
+
+        list.append(0x20)
+        try list.write(to: viewers.url)
+        #expect(throws: CLIError.self) { try viewers.all() }
+        #expect(!viewers.allows(phone))
+        #expect(revocations.check(viewers, among: [phone], at: start) == .retry)
+        #expect(revocations.check(viewers, among: [phone], at: start.advanced(by: MirrorViewerRevocations.readGrace)) == .unreadable)
+    }
+
+    @Test("An oversized update preserves the last stored list")
+    func oversizedUpdate() throws {
+        let viewers = store()
+        defer { try? FileManager.default.removeItem(at: viewers.url.deletingLastPathComponent()) }
+        try viewers.add(id: phone, name: "Phone")
+        let original = try Data(contentsOf: viewers.url)
+        let oversizedID = String(repeating: "a", count: MirrorViewers.maximumBytes)
+        #expect(throws: CLIError.self) { try viewers.add(id: oversizedID, name: "Tablet") }
+        #expect(try Data(contentsOf: viewers.url) == original)
     }
 
     @Test("Names are stored as one short line", arguments: [

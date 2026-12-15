@@ -97,7 +97,7 @@ final class MirrorPathLogger: PathEventCallback {
 }
 
 /// One viewer's place on this Mac: the iroh connection it has now, which a newer one from the same
-/// viewer replaces. `MirrorEndpoint` lets connections in and the host hands each to its viewer's
+/// viewer replaces. The host admits connections and hands each to its viewer's
 /// link, so every paired viewer has one of these and any number are connected at once.
 ///
 /// The client opens one two-way QUIC stream for control messages (first byte "C"). Video goes on
@@ -112,6 +112,8 @@ final class MirrorLink: @unchecked Sendable {
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var connection: Connection?
+    private var pending: [ObjectIdentifier: Connection] = [:]
+    private var stopped: (reason: String, code: Int64)?
     private var control: AsyncStream<Data>.Continuation?
     private var video: AsyncStream<Data>.Continuation?
     private var backlog = 0
@@ -143,7 +145,7 @@ final class MirrorLink: @unchecked Sendable {
 
     init(queue: DispatchQueue) { self.queue = queue }
 
-    var hasViewer: Bool { lock.lock(); defer { lock.unlock() }; return connection != nil }
+    var hasViewer: Bool { lock.withLock { stopped == nil && connection != nil } }
 
     /// Bytes of control messages handed over but not yet accepted by the QUIC stream.
     var controlBacklog: Int { lock.lock(); defer { lock.unlock() }; return controlQueued }
@@ -151,9 +153,19 @@ final class MirrorLink: @unchecked Sendable {
     /// Video messages handed over but not yet accepted by the QUIC stream.
     var videoBacklog: Int { lock.lock(); defer { lock.unlock() }; return backlog }
 
-    /// Serves a connection the endpoint has let in, until it closes. It takes the place of the
+    /// Serves a connection the host has let in, until it closes. It takes the place of the
     /// connection this link had.
     func serve(_ connection: Connection) async throws {
+        let id = ObjectIdentifier(connection)
+        let stopped = lock.withLock {
+            if self.stopped == nil { pending[id] = connection }
+            return self.stopped
+        }
+        if let stopped {
+            try? connection.close(errorCode: stopped.code, reason: Data(stopped.reason.utf8))
+            return
+        }
+        defer { lock.withLock { pending[id] = nil } }
         let viewer = connection.remoteId().description
         /// Whether another viewer has this place now and keeps it. Asked when the connection
         /// arrives, and again once it has opened its control stream: a connection that arrived
@@ -189,7 +201,9 @@ final class MirrorLink: @unchecked Sendable {
         let controlSend = controlStream.send(), controlReceive = controlStream.recv()
         try? await controlSend.setPriority(p: 1)    // pongs must not wait behind video
         let (controlData, controlInput) = AsyncStream<Data>.makeStream()
-        let (previous, number) = lock.withLock { () -> (Connection?, Int) in
+        let attached = lock.withLock { () -> (Connection?, Int)? in
+            pending[id] = nil
+            guard self.stopped == nil else { return nil }
             let previous = self.connection
             control?.finish()
             video?.finish()
@@ -206,11 +220,12 @@ final class MirrorLink: @unchecked Sendable {
             backlog = 0
             return (previous, controlNumber)
         }
+        guard let (previous, number) = attached else { return }
         try? previous?.close(errorCode: 0, reason: Data())
         watch = connection.watchPathEvents(callback: MirrorPathLogger(log: { [weak self] text in self?.onNote?(text) }, selected: { [weak self] relay in
             self?.queue.async { if self?.isCurrent(connection) == true { self?.onPathSelected?(relay) } }
         }, direct: { [weak self] remote in self?.onDirectPath?(remote) }))
-        queue.async { self.onConnected?() }
+        queue.async { if self.isCurrent(connection) { self.onConnected?() } }
 
         Task {
             for await data in controlData {
@@ -251,14 +266,15 @@ final class MirrorLink: @unchecked Sendable {
         await withCheckedContinuation { (told: CheckedContinuation<Void, Never>) in
             queue.async {
                 defer { told.resume() }
-                guard self.isCurrent(connection) else { return }
-                self.lock.lock()
-                self.connection = nil
-                self.control?.finish(); self.control = nil
-                self.video?.finish(); self.video = nil
-                self.videoSend = nil
-                self.lock.unlock()
-                self.onClosed?()
+                let wasCurrent = self.lock.withLock {
+                    guard self.connection === connection else { return false }
+                    self.connection = nil
+                    self.control?.finish(); self.control = nil
+                    self.video?.finish(); self.video = nil
+                    self.videoSend = nil
+                    return true
+                }
+                if wasCurrent { self.onClosed?() }
             }
         }
     }
@@ -267,7 +283,7 @@ final class MirrorLink: @unchecked Sendable {
     /// notes that the viewer was just heard from.
     private func isCurrent(_ connection: Connection) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard self.connection === connection else { return false }
+        guard stopped == nil, self.connection === connection else { return false }
         lastHeard = ProcessInfo.processInfo.systemUptime
         return true
     }
@@ -340,6 +356,20 @@ final class MirrorLink: @unchecked Sendable {
     func close(reason: String, code: Int64 = MirrorClose.stopped) {
         lock.lock(); let connection = self.connection; lock.unlock()
         try? connection?.close(errorCode: code, reason: Data(reason.utf8))
+    }
+
+    /// Retires the link, including connections that are still opening their control stream.
+    func stop(reason: String, code: Int64) {
+        let connections = lock.withLock { () -> [Connection] in
+            guard stopped == nil else { return [] }
+            stopped = (reason, code)
+            var connections = Array(pending.values)
+            pending.removeAll()
+            if let connection { connections.append(connection) }
+            return connections
+        }
+        let reason = Data(reason.utf8)
+        for connection in connections { try? connection.close(errorCode: code, reason: reason) }
     }
 }
 #endif

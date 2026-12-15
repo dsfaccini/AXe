@@ -20,12 +20,39 @@ struct MirrorViewers: Sendable {
     let url: URL
 
     static var defaultURL: URL { MirrorIdentity.keyURL.deletingLastPathComponent().appendingPathComponent("viewers.json") }
+    static let maximumBytes = 4 * 1024 * 1024
+    private static let sizeError = "the list exceeds \(maximumBytes) bytes"
 
     init(url: URL = MirrorViewers.defaultURL) { self.url = url }
 
     private struct File: Codable {
         var version = 1
         var viewers: [MirrorViewer]
+    }
+
+    fileprivate struct Revision: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanoseconds = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanoseconds = info.st_ctimespec.tv_nsec
+        }
+    }
+
+    fileprivate struct Snapshot {
+        let viewers: [MirrorViewer]
+        let revision: Revision?
     }
 
     private static let decoder: JSONDecoder = {
@@ -41,35 +68,57 @@ struct MirrorViewers: Sendable {
         return encoder
     }()
 
-    /// The paired viewers, oldest first. A missing file is an empty list; a file that cannot be read
-    /// as a list is an error, so that a damaged file never silently lets everyone in or out.
+    /// The paired viewers, oldest first. A missing file is an empty list. Other read failures
+    /// leave the list unknown.
     func all() throws -> [MirrorViewer] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        try read()?.viewers ?? []
+    }
+
+    /// Returns nil when the open file still matches the last successful read.
+    fileprivate func read(ifChangedSince previous: Revision? = nil) throws -> Snapshot? {
+        func readError(_ message: String) -> CLIError {
+            CLIError(errorDescription: "The list of paired viewers at \(url.path) cannot be read: \(message)", code: .readFailed)
+        }
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            let error = errno
+            if error == ENOENT { return Snapshot(viewers: [], revision: nil) }
+            throw readError(String(cString: strerror(error)))
+        }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw readError(String(cString: strerror(errno))) }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw readError("expected a regular file") }
+        guard info.st_size <= Self.maximumBytes else { throw readError(Self.sizeError) }
+        let revision = Revision(info)
+        guard revision != previous else { return nil }
+
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        var data = Data()
+        data.reserveCapacity(Int(info.st_size))
         do {
-            return try Self.decoder.decode(File.self, from: Data(contentsOf: url)).viewers
+            // Bound the read even if the file grows after fstat.
+            while data.count <= Self.maximumBytes {
+                let remaining = Self.maximumBytes + 1 - data.count
+                guard let chunk = try file.read(upToCount: min(remaining, 64 * 1024)), !chunk.isEmpty else { break }
+                data.append(chunk)
+            }
         } catch {
-            throw CLIError(errorDescription: "The list of paired viewers at \(url.path) cannot be read: \(error.localizedDescription)", code: .readFailed)
+            throw readError(error.localizedDescription)
+        }
+        guard data.count <= Self.maximumBytes else { throw readError(Self.sizeError) }
+        do {
+            let viewers = try Self.decoder.decode(File.self, from: data).viewers
+            return Snapshot(viewers: viewers, revision: revision)
+        } catch {
+            throw readError(error.localizedDescription)
         }
     }
 
-    /// When the list was last written, nil when there is none. A host with viewers connected looks
-    /// at this to learn that one of them may have been removed.
-    var changed: Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-    }
+    /// The record authorizing this viewer to connect. A list that cannot be read allows nobody.
+    func pairedViewer(_ id: String) -> MirrorViewer? { (try? all())?.first { $0.id == id } }
 
-    /// Of `connected`, the viewers that are no longer on the list. Empty when the list cannot be
-    /// read: a file that is damaged for a moment must not throw everyone out, and nobody new is
-    /// let in while it is.
-    func removed(among connected: [String]) -> [String] {
-        guard let paired = try? all() else { return [] }
-        return connected.filter { id in !paired.contains { $0.id == id } }
-    }
-
-    /// Whether this viewer may connect. A list that cannot be read allows nobody.
-    func allows(_ id: String) -> Bool {
-        ((try? all()) ?? []).contains { $0.id == id }
-    }
+    func allows(_ id: String) -> Bool { pairedViewer(id) != nil }
 
     /// Adds a viewer, or renames it and refreshes its date if it is already paired.
     ///
@@ -136,6 +185,9 @@ struct MirrorViewers: Sendable {
         var viewers = try all()
         try edit(&viewers)
         let data = try Self.encoder.encode(File(viewers: viewers))
+        guard data.count <= Self.maximumBytes else {
+            throw CLIError(errorDescription: "Could not write the list of paired viewers to \(url.path): \(Self.sizeError).", code: .outputFailed)
+        }
         // Written to a private file first and moved into place, so the list is never readable by
         // others and never half written.
         let temporary = url.path + ".new"
@@ -150,6 +202,36 @@ struct MirrorViewers: Sendable {
         guard written == data.count, rename(temporary, url.path) == 0 else {
             unlink(temporary)
             throw CLIError(errorDescription: "Could not write the list of paired viewers to \(url.path).", code: .outputFailed)
+        }
+    }
+}
+
+/// Rechecks the paired viewers for sessions the host has already admitted.
+struct MirrorViewerRevocations {
+    enum Check: Equatable {
+        case unpaired([String])
+        case retry
+        case unreadable
+    }
+
+    static let readGrace: Duration = .seconds(5)
+    private var unreadableSince: ContinuousClock.Instant?
+    private var revision: MirrorViewers.Revision?
+    private var pairedIDs: Set<String> = []
+
+    mutating func check(_ viewers: MirrorViewers, among known: [String], at now: ContinuousClock.Instant = .now) -> Check {
+        do {
+            if let snapshot = try viewers.read(ifChangedSince: revision) {
+                revision = snapshot.revision
+                pairedIDs = Set(snapshot.viewers.map(\.id))
+            }
+            unreadableSince = nil
+            return .unpaired(known.filter { !pairedIDs.contains($0) })
+        } catch {
+            revision = nil
+            let since = unreadableSince ?? now
+            unreadableSince = since
+            return since.duration(to: now) >= Self.readGrace ? .unreadable : .retry
         }
     }
 }

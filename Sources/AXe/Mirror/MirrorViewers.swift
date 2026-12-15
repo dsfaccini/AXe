@@ -41,35 +41,30 @@ struct MirrorViewers: Sendable {
         return encoder
     }()
 
-    /// The paired viewers, oldest first. A missing file is an empty list; a file that cannot be read
-    /// as a list is an error, so that a damaged file never silently lets everyone in or out.
+    /// The paired viewers, oldest first. A missing file is an empty list. Other read failures
+    /// leave the list unknown.
     func all() throws -> [MirrorViewer] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        func readError(_ message: String) -> CLIError {
+            CLIError(errorDescription: "The list of paired viewers at \(url.path) cannot be read: \(message)", code: .readFailed)
+        }
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            let error = errno
+            if error == ENOENT { return [] }
+            throw readError(String(cString: strerror(error)))
+        }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         do {
-            return try Self.decoder.decode(File.self, from: Data(contentsOf: url)).viewers
+            return try Self.decoder.decode(File.self, from: file.readToEnd() ?? Data()).viewers
         } catch {
-            throw CLIError(errorDescription: "The list of paired viewers at \(url.path) cannot be read: \(error.localizedDescription)", code: .readFailed)
+            throw readError(error.localizedDescription)
         }
     }
 
-    /// When the list was last written, nil when there is none. A host with viewers connected looks
-    /// at this to learn that one of them may have been removed.
-    var changed: Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-    }
+    /// The record authorizing this viewer to connect. A list that cannot be read allows nobody.
+    func pairedViewer(_ id: String) -> MirrorViewer? { (try? all())?.first { $0.id == id } }
 
-    /// Of `connected`, the viewers that are no longer on the list. Empty when the list cannot be
-    /// read: a file that is damaged for a moment must not throw everyone out, and nobody new is
-    /// let in while it is.
-    func removed(among connected: [String]) -> [String] {
-        guard let paired = try? all() else { return [] }
-        return connected.filter { id in !paired.contains { $0.id == id } }
-    }
-
-    /// Whether this viewer may connect. A list that cannot be read allows nobody.
-    func allows(_ id: String) -> Bool {
-        ((try? all()) ?? []).contains { $0.id == id }
-    }
+    func allows(_ id: String) -> Bool { pairedViewer(id) != nil }
 
     /// Adds a viewer, or renames it and refreshes its date if it is already paired.
     ///
@@ -151,5 +146,28 @@ struct MirrorViewers: Sendable {
             unlink(temporary)
             throw CLIError(errorDescription: "Could not write the list of paired viewers to \(url.path).", code: .outputFailed)
         }
+    }
+}
+
+/// Rechecks the paired viewers for sessions the host has already admitted.
+struct MirrorViewerRevocations {
+    enum Check: Equatable {
+        case unpaired([String])
+        case retry
+        case unreadable
+    }
+
+    static let readGrace: Duration = .seconds(5)
+    private var unreadableSince: ContinuousClock.Instant?
+
+    mutating func check(_ viewers: MirrorViewers, among known: [String], at now: ContinuousClock.Instant = .now) -> Check {
+        if let paired = try? viewers.all() {
+            unreadableSince = nil
+            let ids = Set(paired.map(\.id))
+            return .unpaired(known.filter { !ids.contains($0) })
+        }
+        let since = unreadableSince ?? now
+        unreadableSince = since
+        return since.duration(to: now) >= Self.readGrace ? .unreadable : .retry
     }
 }

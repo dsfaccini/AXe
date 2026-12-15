@@ -238,9 +238,9 @@ final class MirrorSession: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Stops streaming and closes the viewer's connection, so that it notices at once. `reason` and
-    /// `code` are what the viewer is told: the host stopped, or the viewer is no longer paired.
+    /// Retires the viewer's link and stops streaming. `reason` and `code` are what the viewer is told.
     func stop(reason: String = "host stopped", code: Int64 = MirrorClose.stopped) {
+        link.stop(reason: reason, code: code)
         rotationWatch?.cancel()
         queue.sync {
             adaptTimer?.cancel()
@@ -251,7 +251,6 @@ final class MirrorSession: NSObject, @unchecked Sendable {
             encoder = nil
         }
         demoLock?.visitorLeft()
-        link.close(reason: reason, code: code)
     }
 
     /// Opens the simulator's touch connection, unless it is open or being opened. Called when a

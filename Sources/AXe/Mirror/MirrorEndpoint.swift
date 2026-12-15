@@ -2,9 +2,8 @@
 import Foundation
 import IrohLib
 
-/// The Mac's iroh endpoint: the one address every paired viewer connects to. It lets a connection
-/// in when the viewer is paired and hands it on (`onViewer`) to be served by that viewer's own
-/// `MirrorLink`. Any number of viewers may be connected at once.
+/// The Mac's iroh endpoint: the one address every paired viewer connects to. It hands an
+/// authenticated connection to the host, which checks pairing before serving it.
 final class MirrorEndpoint: @unchecked Sendable {
     private let queue = DispatchQueue(label: "axe.mirror.endpoint")
     private let lock = NSLock()
@@ -47,13 +46,9 @@ final class MirrorEndpoint: @unchecked Sendable {
     static let onlineWithin: TimeInterval = 20
     /// How many times in a row binding again is tried before the host gives up.
     static let bindAttempts = 3
-    /// Asked for every incoming connection with the viewer's endpoint ID, which iroh has verified.
-    /// Nil lets every viewer in.
-    var allows: ((String) -> Bool)?
-    var onRefused: ((String) -> Void)?
-    /// A connection that was let in, with the viewer's endpoint ID. It returns when the connection
-    /// has closed.
-    var onViewer: ((Connection, String) async throws -> Void)?
+    /// A connection with the viewer's endpoint ID, which iroh has verified. True means the host
+    /// admitted the connection and has finished serving it.
+    var onViewer: ((Connection, String) async throws -> Bool)?
     /// Whether any viewer is connected now.
     var hasViewers: (() -> Bool)?
     /// Closes every viewer's connection with this reason: the endpoint is about to be bound again.
@@ -114,18 +109,12 @@ final class MirrorEndpoint: @unchecked Sendable {
         }
     }
 
-    /// Lets a paired viewer's connection in and hands it on, until it closes.
+    /// Hands a verified viewer's connection to the host for admission and serving.
     private func admit(_ connection: Connection) async throws {
         let viewer = connection.remoteId().description
-        if let allows, !allows(viewer) {
-            // Closed before any stream is accepted: an unpaired viewer gets no video and can send no touch.
-            try? connection.close(errorCode: MirrorClose.notPaired, reason: Data("not paired".utf8))
-            onNote?("refused unpaired viewer \(viewer)")
-            onRefused?(viewer)
-            return
+        if try await onViewer?(connection, viewer) == true {
+            allowDirectAgainLater()
         }
-        try await onViewer?(connection, viewer)
-        allowDirectAgainLater()
     }
 
     /// Closes the endpoint and binds it again, on the relay alone or with direct paths allowed.

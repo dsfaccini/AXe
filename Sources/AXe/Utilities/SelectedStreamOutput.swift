@@ -13,7 +13,7 @@ final class SelectedStreamOutput {
 
     init(descriptor: Int32, writeTimeout: Double = 5) throws {
         guard writeTimeout.isFinite, writeTimeout > 0, writeTimeout <= 5 else {
-            throw CLIError(errorDescription: "Invalid selected stream write timeout", code: .invalidArguments)
+            throw CLIError(errorDescription: "Invalid stream write timeout", code: .invalidArguments)
         }
         let flags = fcntl(descriptor, F_GETFL)
         guard flags >= 0 else { throw Self.posixError() }
@@ -43,7 +43,7 @@ final class SelectedStreamOutput {
             try Task.checkCancellation()
             if offset == 0, stopRequested() { return false }
             guard ProcessInfo.processInfo.systemUptime < deadline else {
-                throw CLIError(errorDescription: "Selected stream output timed out after \(offset) of \(data.count) bytes", code: .timeout)
+                throw CLIError(errorDescription: "Stream output timed out after \(offset) of \(data.count) bytes", code: .timeout)
             }
             let written = data.withUnsafeBytes { bytes in
                 Darwin.write(descriptor, bytes.baseAddress!.advanced(by: offset), min(65_536, data.count - offset))
@@ -54,7 +54,7 @@ final class SelectedStreamOutput {
                 await Task.yield()
                 continue
             }
-            if written == 0 { throw CLIError(errorDescription: "Selected stream output made no progress", code: .outputFailed) }
+            if written == 0 { throw CLIError(errorDescription: "Stream output made no progress", code: .outputFailed) }
             let code = errno
             if code == EINTR { await Task.yield(); continue }
             guard code == EAGAIN || code == EWOULDBLOCK else {

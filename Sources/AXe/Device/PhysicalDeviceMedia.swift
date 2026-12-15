@@ -100,7 +100,7 @@ enum PhysicalDeviceMedia {
         var count = 1
         var lastCaptured = first.hostCaptureTime
         var lastPresentation = CMTime.zero
-        try await recorder.appendSelected(image: image, presentationTime: .zero)
+        try await recorder.append(image: image, presentationTime: .zero)
         RecordVideo.progress("Device recording accepted frames: \(count)")
         while let next = try await capture.next(untilStop: owner) {
             let nextImage = try recordingImage(next.png)
@@ -111,7 +111,7 @@ enum PhysicalDeviceMedia {
             if presentation <= lastPresentation {
                 presentation = CMTimeAdd(lastPresentation, CMTime(value: 1, timescale: 600))
             }
-            try await recorder.appendSelected(image: nextImage, presentationTime: presentation)
+            try await recorder.append(image: nextImage, presentationTime: presentation)
             lastPresentation = presentation
             lastCaptured = next.hostCaptureTime
             count += 1

@@ -296,20 +296,9 @@ final class H264StreamRecorder: @unchecked Sendable {
         self.adaptor = adaptor
     }
 
-    func append(image: CGImage, presentationTime: CMTime) throws {
-        if !input.isReadyForMoreMediaData {
-            while !input.isReadyForMoreMediaData {
-                Thread.sleep(forTimeInterval: 0.005)
-            }
-        }
-
-        try appendReady(image: image, presentationTime: presentationTime)
-    }
-
-    /// Selected recording must yield so stop signals and task cancellation can be handled.
-    /// The single recording owner serializes all writer calls.
+    /// Readiness waits yield so the recording owner can observe cancellation.
     @MainActor
-    func appendSelected(image: CGImage, presentationTime: CMTime, aspectFit: Bool = false) async throws {
+    func append(image: CGImage, presentationTime: CMTime, aspectFit: Bool = false) async throws {
         let deadline = ProcessInfo.processInfo.systemUptime + 5
         while !input.isReadyForMoreMediaData {
             try Task.checkCancellation()

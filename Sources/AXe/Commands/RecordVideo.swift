@@ -209,7 +209,7 @@ struct RecordVideo: AsyncParsableCommand {
         let startTime = Date()
         var lastPresentationTime = CMTime.zero
 
-        try recorder.append(image: initialImage, presentationTime: .zero)
+        try await recorder.append(image: initialImage, presentationTime: .zero)
         let writerStartTime = Date()
 
         while true {
@@ -222,16 +222,23 @@ struct RecordVideo: AsyncParsableCommand {
 
             let frameStart = Date()
 
+            let image: CGImage?
             do {
-                let cgImage = try await VideoFrameUtilities.captureScreenshotImage(from: simulator)
-
+                image = try await VideoFrameUtilities.captureScreenshotImage(from: simulator)
+            } catch is CancellationError {
+                break
+            } catch {
+                image = nil
+                FileHandle.standardError.write(Data("Error capturing frame: \(error.localizedDescription)\n".utf8))
+            }
+            if let image {
                 let now = Date()
                 var presentationTime = CMTime(seconds: now.timeIntervalSince(writerStartTime), preferredTimescale: 600)
                 if presentationTime <= lastPresentationTime {
                     presentationTime = CMTimeAdd(lastPresentationTime, CMTime(value: 1, timescale: 600))
                 }
 
-                try recorder.append(image: cgImage, presentationTime: presentationTime)
+                try await recorder.append(image: image, presentationTime: presentationTime)
                 lastPresentationTime = presentationTime
                 frameCount += 1
 
@@ -241,8 +248,6 @@ struct RecordVideo: AsyncParsableCommand {
                     let actualFPS = Double(frameCount) / max(elapsed, 0.0001)
                     Self.progress(String(format: "Captured %lld frames (%.1f FPS actual)", frameCount, actualFPS))
                 }
-            } catch {
-                FileHandle.standardError.write(Data("Error capturing frame: \(error.localizedDescription)\n".utf8))
             }
 
             let elapsed = Date().timeIntervalSince(frameStart)

@@ -49,7 +49,7 @@ enum FollowActiveVideoRecording {
         var count: Int64 = 1
         var changes: Int64 = 0
         var maximumGap: Double = 0
-        try await writer.appendSelected(image: image, presentationTime: .zero, aspectFit: true)
+        try await writer.append(image: image, presentationTime: .zero, aspectFit: true)
         log("Follow-active recording accepted frames: 1")
         while !owner.stopRequested {
             try Task.checkCancellation()
@@ -69,7 +69,7 @@ enum FollowActiveVideoRecording {
             }
             var time = CMTime(seconds: accepted - firstAccepted, preferredTimescale: 600)
             if time <= lastPresentation { time = CMTimeAdd(lastPresentation, CMTime(value: 1, timescale: 600)) }
-            try await writer.appendSelected(image: image, presentationTime: time, aspectFit: true)
+            try await writer.append(image: image, presentationTime: time, aspectFit: true)
             lastPresentation = time
             lastAccepted = accepted
             last = frame

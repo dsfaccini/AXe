@@ -49,7 +49,7 @@ enum SelectedVideoRecording {
         var lastPresentation = CMTime.zero
         var last = first
         var count: Int64 = 1
-        try await writer.appendSelected(image: image, presentationTime: .zero)
+        try await writer.append(image: image, presentationTime: .zero)
         RecordVideo.progress("Selected recording accepted frames: \(count)")
         while !owner.stopRequested {
             try Task.checkCancellation()
@@ -66,7 +66,7 @@ enum SelectedVideoRecording {
             lastAccepted = ProcessInfo.processInfo.systemUptime
             var time = CMTime(seconds: lastAccepted - firstAccepted, preferredTimescale: 600)
             if time <= lastPresentation { time = CMTimeAdd(lastPresentation, CMTime(value: 1, timescale: 600)) }
-            try await writer.appendSelected(image: image, presentationTime: time)
+            try await writer.append(image: image, presentationTime: time)
             lastPresentation = time
             last = frame
             count += 1

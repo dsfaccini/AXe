@@ -116,9 +116,13 @@ struct MirrorViewersTests {
         #expect(revocations.check(viewers, among: known) == .unpaired(known))
         try viewers.add(id: phone, name: "Phone")
         try viewers.add(id: tablet, name: "Tablet")
+        let timestamps: [FileAttributeKey: Date] = [.modificationDate: Date(timeIntervalSince1970: 1_000)]
+        try FileManager.default.setAttributes(timestamps, ofItemAtPath: viewers.url.path)
         #expect(revocations.check(viewers, among: known) == .unpaired([]))
+        #expect(revocations.check(viewers, among: [phone, "other"]) == .unpaired(["other"]))
         let other = MirrorViewers(url: viewers.url)
         #expect(try other.remove(matching: "Phone").count == 1)
+        try FileManager.default.setAttributes(timestamps, ofItemAtPath: viewers.url.path)
         #expect(revocations.check(viewers, among: known) == .unpaired([phone]))
         #expect(try other.remove(matching: "Tablet").count == 1)
         #expect(revocations.check(viewers, among: [tablet]) == .unpaired([tablet]))
@@ -177,6 +181,38 @@ struct MirrorViewersTests {
         try FileManager.default.createDirectory(at: viewers.url, withIntermediateDirectories: true)
         #expect(throws: CLIError.self) { try viewers.all() }
         #expect(!viewers.allows(phone))
+    }
+
+    @Test("An oversized viewer list denies admission and expires the grace period")
+    func oversizedFile() throws {
+        let viewers = store()
+        defer { try? FileManager.default.removeItem(at: viewers.url.deletingLastPathComponent()) }
+        try viewers.add(id: phone, name: "Phone")
+        var list = try Data(contentsOf: viewers.url)
+        list.append(Data(repeating: 0x20, count: MirrorViewers.maximumBytes - list.count))
+        try list.write(to: viewers.url)
+        var revocations = MirrorViewerRevocations()
+        let start = ContinuousClock.now
+        #expect(viewers.allows(phone))
+        #expect(revocations.check(viewers, among: [phone], at: start) == .unpaired([]))
+
+        list.append(0x20)
+        try list.write(to: viewers.url)
+        #expect(throws: CLIError.self) { try viewers.all() }
+        #expect(!viewers.allows(phone))
+        #expect(revocations.check(viewers, among: [phone], at: start) == .retry)
+        #expect(revocations.check(viewers, among: [phone], at: start.advanced(by: MirrorViewerRevocations.readGrace)) == .unreadable)
+    }
+
+    @Test("An oversized update preserves the last stored list")
+    func oversizedUpdate() throws {
+        let viewers = store()
+        defer { try? FileManager.default.removeItem(at: viewers.url.deletingLastPathComponent()) }
+        try viewers.add(id: phone, name: "Phone")
+        let original = try Data(contentsOf: viewers.url)
+        let oversizedID = String(repeating: "a", count: MirrorViewers.maximumBytes)
+        #expect(throws: CLIError.self) { try viewers.add(id: oversizedID, name: "Tablet") }
+        #expect(try Data(contentsOf: viewers.url) == original)
     }
 
     @Test("Names are stored as one short line", arguments: [

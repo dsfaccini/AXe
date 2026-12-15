@@ -56,7 +56,7 @@ enum SelectedStreamFrame {
             }
             return Encoded(bytes: pixels, width: width, height: height)
         }
-        let jpeg = try await VideoFrameUtilities.processJPEGData(png, scale: scale, quality: quality)
+        let jpeg = try VideoFrameUtilities.encodeJPEG(image, scale: scale, quality: quality)
         var bytes: Data
         switch format {
         case .mjpeg:

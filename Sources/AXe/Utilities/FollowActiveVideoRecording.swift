@@ -29,6 +29,8 @@ enum FollowActiveVideoRecording {
         defer { try? FileManager.default.removeItem(at: temporary) }
         let recovery = Recovery()
         log("Recording the measured active display; Ctrl+C stops and saves accepted frames.")
+        let frameInterval = 1 / Double(fps)
+        var frameStarted = ProcessInfo.processInfo.systemUptime
         guard let first = try await recovery.capture(owner: owner, simulator: simulator,
             expectedBoot: expectedBoot) else {
             throw CLIError(errorDescription: "Recording stopped before a complete active-display frame", code: .captureFailed)
@@ -51,9 +53,10 @@ enum FollowActiveVideoRecording {
         log("Follow-active recording accepted frames: 1")
         while !owner.stopRequested {
             try Task.checkCancellation()
-            let remaining = 1 / Double(fps) - (ProcessInfo.processInfo.systemUptime - lastAccepted)
+            let remaining = frameInterval - (ProcessInfo.processInfo.systemUptime - frameStarted)
             if remaining > 0 { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) }
             guard !owner.stopRequested else { break }
+            frameStarted = ProcessInfo.processInfo.systemUptime
             guard let frame = try await recovery.capture(owner: owner, simulator: simulator,
                 expectedBoot: first.before.observation.bootIdentity) else { break }
             guard let image = VideoFrameUtilities.makeCGImage(from: frame.png) else {

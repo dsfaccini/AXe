@@ -32,7 +32,8 @@ final class MirrorHostSessions: @unchecked Sendable {
     private var hostLoad = MirrorHostLoad(busy: false, load: 0, cpu: 0)    // under `lock`
     private var loadTimer: DispatchSourceTimer?
     private var relayWatch: Task<Void, Never>?
-    private var viewersChanged: Date?                       // on `queue`: the list of paired viewers as last looked at
+    private var viewerRevocations = MirrorViewerRevocations()  // on `queue`
+    private static let unreadableViewers = "paired viewer list unavailable"
     /// One event for the command to print: a name and its fields. An event that comes from a
     /// viewer's session carries that viewer's ID as `viewer`, as `paired` and `refused` do, and
     /// the name it was paired under as `viewerName`.
@@ -77,10 +78,6 @@ final class MirrorHostSessions: @unchecked Sendable {
             mirrorNote("Warning: " + message)
             self?.onEvent?(["event": "warning", "code": code, "message": message])
         }
-        if let viewers = settings.viewers {
-            endpoint.allows = { viewers.allows($0) }
-            endpoint.onRefused = { [weak self] viewer in self?.onEvent?(["event": "refused", "viewer": viewer, "reason": "not paired"]) }
-        }
         endpoint.avoidsLocalNetwork = settings.avoidLocalNetwork
         if settings.assumeLocalNetworkBlocked { endpoint.localNetworkCheck = { .blocked } }
         endpoint.hasViewers = { [weak self] in self?.hasViewer ?? false }
@@ -88,11 +85,19 @@ final class MirrorHostSessions: @unchecked Sendable {
             for session in self?.all() ?? [] { session.link.close(reason: reason) }
         }
         endpoint.onViewer = { [weak self] connection, viewer in
-            guard let self, let session = self.session(for: viewer) else {
+            switch self?.session(for: viewer) {
+            case .session(let session):
+                try await session.link.serve(connection)
+                return true
+            case .refused:
+                // No stream has been accepted yet.
+                try? connection.close(errorCode: MirrorClose.notPaired, reason: Data("not paired".utf8))
+                mirrorNote("refused unpaired viewer \(viewer)")
+                self?.onEvent?(["event": "refused", "viewer": viewer, "reason": "not paired"])
+            case .unavailable, nil:
                 try? connection.close(errorCode: MirrorClose.stopped, reason: Data("host stopped".utf8))
-                return
             }
-            try await session.link.serve(connection)
+            return false
         }
         // A demo's one session is there before its first visitor, so that the sample app is put in
         // front, and a missing one found, as the host starts.
@@ -123,26 +128,37 @@ final class MirrorHostSessions: @unchecked Sendable {
 
     private var hasViewer: Bool { all().contains { $0.hasViewer } }
 
-    /// The viewer's session, made now if this is the first time it has connected. Nil once the
-    /// host has stopped.
-    private func session(for viewer: String) -> MirrorSession? {
+    private enum Admission {
+        case session(MirrorSession)
+        case refused
+        case unavailable
+    }
+
+    /// Checks pairing and gets the session under the same lock used to remove revoked sessions.
+    private func session(for viewer: String) -> Admission {
         lock.lock()
         defer { lock.unlock() }
-        guard !stopped else { return nil }
+        guard !stopped else { return .unavailable }
+        let name: String?
+        if !settings.demo, let viewers = settings.viewers {
+            guard let match = viewers.pairedViewer(viewer) else { return .refused }
+            name = match.name
+        } else {
+            name = nil
+        }
         let key = settings.demo ? "" : viewer
-        if let existing = sessions[key] { return existing }
+        if let existing = sessions[key] { return .session(existing) }
         // Each session reads the simulator's screen through a framebuffer of its own.
         var framebuffer: FBFramebuffer?
         if let simulator {
             do { framebuffer = try MirrorHost.framebuffer(of: simulator) } catch {
                 mirrorNote("the simulator's screen could not be read for a viewer: \(CLIErrorMapping.failure(for: error).message)")
-                return nil
+                return .unavailable
             }
         }
         let session = MirrorSession(simulator: simulator, framebuffer: framebuffer, settings: settings)
         // The name the viewer was paired under, for whoever reads the events: with several viewers
         // connected, an event alone does not say whose it is.
-        let name = key.isEmpty ? nil : (try? settings.viewers?.all())?.first { $0.id == viewer }?.name
         session.onEvent = { [weak self] event in
             var event = event
             if !key.isEmpty {
@@ -161,24 +177,39 @@ final class MirrorHostSessions: @unchecked Sendable {
         session.hostLoadChanged(hostLoad, tell: false)
         sessions[key] = session
         if !key.isEmpty { mirrorNote("a session for \(name ?? viewer): \(sessions.count) viewer\(sessions.count == 1 ? "" : "s") known") }
-        return session
+        return .session(session)
     }
 
-    /// Ends the session of every viewer that has been removed from the list of paired viewers, so
-    /// that `axe remote unpair` takes a device's access away at once and not when its connection
-    /// next happens to drop: a paired viewer can delete simulators. Looked at once a second, and
-    /// the list is read only when its file has changed.
+    /// Rechecks the list on every tick while there are paired sessions and retires revoked
+    /// sessions. A failed read is retried for a short grace period before every session is retired.
     private func dropUnpaired() {
-        guard let viewers = lock.withLock({ settings.demo ? nil : settings.viewers }) else { return }
-        let changed = viewers.changed
-        guard changed != viewersChanged else { return }
-        viewersChanged = changed
-        let known = lock.withLock { Array(sessions.keys) }
-        for viewer in viewers.removed(among: known) {
-            guard let session = lock.withLock({ sessions.removeValue(forKey: viewer) }) else { continue }
-            mirrorNote("\(viewer) is no longer paired: closing its session")
-            session.stop(reason: "not paired", code: MirrorClose.notPaired)
-            onEvent?(["event": "unpaired", "viewer": viewer])
+        let (removed, unreadable) = lock.withLock { () -> ([String: MirrorSession], Bool) in
+            guard !settings.demo, let viewers = settings.viewers, !sessions.isEmpty else { return ([:], false) }
+            switch viewerRevocations.check(viewers, among: Array(sessions.keys)) {
+            case .retry:
+                return ([:], false)
+            case .unreadable:
+                let removed = sessions
+                sessions.removeAll()
+                viewerRevocations = MirrorViewerRevocations()
+                return (removed, true)
+            case .unpaired(let ids):
+                var removed: [String: MirrorSession] = [:]
+                for id in ids { removed[id] = sessions.removeValue(forKey: id) }
+                return (removed, false)
+            }
+        }
+        if unreadable {
+            let message = "The list of paired viewers could not be read. Viewer sessions were closed."
+            for session in removed.values { session.stop(reason: Self.unreadableViewers, code: MirrorClose.internalError) }
+            mirrorNote(message)
+            onEvent?(["event": "warning", "code": "viewerListUnreadable", "message": message])
+        } else {
+            for (viewer, session) in removed {
+                mirrorNote("\(viewer) is no longer paired: closing its session")
+                session.stop(reason: "not paired", code: MirrorClose.notPaired)
+                onEvent?(["event": "unpaired", "viewer": viewer])
+            }
         }
     }
 

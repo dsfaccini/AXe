@@ -7,7 +7,7 @@ extension AsyncParsableCommand {
     func setup(logger: AxeLogger) async throws {
         // Check Xcode availability
         do {
-            let developerDirectory = try FBXcodeDirectory.resolveDeveloperDirectory()
+            let developerDirectory = try FBXcodeConfiguration.resolveDeveloperDirectory()
             if developerDirectory.isEmpty {
                 logger.error().log("No active Xcode developer directory was found")
                 throw CLIError(

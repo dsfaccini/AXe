@@ -9,7 +9,7 @@ func performGlobalSetup(logger: AxeLogger) async throws {
     // Check Xcode availability
     logger.info().log("Checking Xcode availability...")
     do {
-        let xcodePath = try FBXcodeDirectory.resolveDeveloperDirectory()
+        let xcodePath = try FBXcodeConfiguration.resolveDeveloperDirectory()
         if xcodePath.isEmpty {
             let errorMessage = "AXe could not find an active Xcode installation. Select Xcode with `xcode-select` or set `DEVELOPER_DIR`, then try again."
             logger.error().log(errorMessage)

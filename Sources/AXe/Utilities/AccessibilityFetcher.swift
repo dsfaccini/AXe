@@ -114,12 +114,13 @@ struct AccessibilityFetcher {
             return try await target.accessibilityElementForFrontmostApplication(bootstrap: bootstrap)
         }
         let data = try await retryingMissingTranslation(logger: logger) {
-            try await readingDirectlyFirst(direct: {
+            let read = try await readingDirectlyFirst(direct: {
                 let element = try await frontmost(false)
                 defer { element.close() }
-                return try serializedAccessibilityData(from: element, keys: keys)
-            }, isUsable: { try containsAccessibilityDescendant(in: $0) && !containsEmptyApplication(in: $0) },
-                bootstrapped: { try await fetchFrontmostAccessibilityInfoJSONData(keys: keys) { try await frontmost(true) } })
+                return try serializeFrontmostRead(from: element, keys: keys)
+            }, isUsable: { $0.hasDescendant && !$0.hasEmptyApplication },
+                bootstrapped: { try await fetchFrontmostRead(keys: keys) { try await frontmost(true) } })
+            return read.data
         }
         return (data, used)
     }
@@ -211,14 +212,14 @@ struct AccessibilityFetcher {
     /// Simulator runtimes 27 and later need a short-lived accessibility bootstrap (0.15-0.45 s)
     /// only before the first read after boot. Read directly first; an empty tree, a transient
     /// point fallback or a failed read falls back to the bootstrapped reads unchanged.
-    static func readingDirectlyFirst(
-        direct: @MainActor () async throws -> Data,
-        isUsable: (Data) throws -> Bool,
-        bootstrapped: @MainActor () async throws -> Data
-    ) async throws -> Data {
+    static func readingDirectlyFirst<Value>(
+        direct: @MainActor () async throws -> Value,
+        isUsable: (Value) throws -> Bool,
+        bootstrapped: @MainActor () async throws -> Value
+    ) async throws -> Value {
         do {
-            let data = try await direct()
-            if (try? isUsable(data)) == true { return data }
+            let value = try await direct()
+            if (try? isUsable(value)) == true { return value }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -307,35 +308,35 @@ struct AccessibilityFetcher {
         return latestData
     }
 
-    private static func fetchFrontmostAccessibilityInfoJSONData(
+    private static func fetchFrontmostRead(
         keys: Set<FBAXKeys>,
         element: @MainActor () async throws -> FBAccessibilityElement
-    ) async throws -> Data {
-        var latestData: Data?
+    ) async throws -> FrontmostRead {
+        var latest: FrontmostRead?
         for attempt in 0..<5 {
             // IDB's former `accessibilityElements(withNestedFormat:)` API also serialized the
             // frontmost application internally. This explicit handle API preserves that scope.
             let accessibilityElement = try await element()
-            let data: Data
+            let read: FrontmostRead
             do {
-                data = try serializedAccessibilityData(from: accessibilityElement, keys: keys)
+                read = try serializeFrontmostRead(from: accessibilityElement, keys: keys)
                 accessibilityElement.close()
             } catch {
                 accessibilityElement.close()
                 throw error
             }
-            latestData = data
-            if try containsAccessibilityDescendant(in: data) {
-                return data
+            latest = read
+            if read.hasDescendant {
+                return read
             }
             if attempt < 4 {
                 try await Task.sleep(for: .milliseconds(50 * (1 << attempt)))
             }
         }
-        guard let latestData else {
+        guard let latest else {
             throw CLIError(errorDescription: "Accessibility hierarchy could not be serialized.", code: .treeUnavailable)
         }
-        return latestData
+        return latest
     }
 
     static func retryingAfterTestManagerRecovery<T>(
@@ -470,44 +471,64 @@ struct AccessibilityFetcher {
 
     private static func serializedAccessibilityData(from accessibilityElement: FBAccessibilityElement,
                                                     keys: Set<FBAXKeys>) throws -> Data {
-        let response = try accessibilityElement.serialize(
+        let response = try accessibilityResponse(from: accessibilityElement, keys: keys)
+        return try serializeAccessibilityInfo(addingCompatibilityDefaults(to: response.elements))
+    }
+
+    private static func accessibilityResponse(from accessibilityElement: FBAccessibilityElement,
+                                              keys: Set<FBAXKeys>) throws -> FBAccessibilityElementsResponse {
+        try accessibilityElement.serialize(
             with: FBAccessibilityRequestOptions(
                 nestedFormat: true,
                 keys: keys,
                 includeSplitViewApplications: true
             )
         )
-        return try serializeAccessibilityInfo(addingCompatibilityDefaults(to: response.elements))
     }
 
-    static func containsAccessibilityDescendant(in data: Data) throws -> Bool {
-        let object = try JSONSerialization.jsonObject(with: data)
+    private struct FrontmostRead {
+        let data: Data
+        let hasDescendant: Bool
+        let hasEmptyApplication: Bool
+    }
+
+    private static func serializeFrontmostRead(from element: FBAccessibilityElement,
+                                               keys: Set<FBAXKeys>) throws -> FrontmostRead {
+        let response = try accessibilityResponse(from: element, keys: keys)
+        let shape = frontmostShape(of: response)
+        let data = try serializeAccessibilityInfo(addingCompatibilityDefaults(to: response.elements))
+        return FrontmostRead(data: data, hasDescendant: shape.hasDescendant,
+            hasEmptyApplication: shape.hasEmptyApplication)
+    }
+
+    /// A secondary app in a split view may need the bootstrapped read to supply its children.
+    private static func frontmostShape(of response: FBAccessibilityElementsResponse)
+        -> (hasDescendant: Bool, hasEmptyApplication: Bool) {
+        let object = response.elements
         let roots: [[String: Any]]
         if let array = object as? [[String: Any]] {
             roots = array
         } else if let root = object as? [String: Any] {
             roots = [root]
         } else {
-            return false
+            return (false, false)
         }
-        return roots.contains { root in
+        let hasDescendant = roots.contains { root in
             guard let children = root["children"] as? [Any] else { return false }
             return !children.isEmpty
         }
-    }
-
-    /// Whether one of several applications in the tree came back with nothing in it. An app launched
-    /// beside another, in split view or as a second window on an iPad, has no accessibility until the
-    /// simulator's accessibility has been prepared again: on the iPad simulator (iPadOS 27.3) a second
-    /// app gave an application element with no children for as long as only direct reads were made, and
-    /// its whole tree on the read after a prepared one.
-    static func containsEmptyApplication(in data: Data) throws -> Bool {
-        guard let roots = try JSONSerialization.jsonObject(with: data) as? [[String: Any]], roots.count > 1 else {
-            return false
-        }
-        return roots.contains { root in
+        let hasEmptyApplication = roots.count > 1 && roots.contains { root in
             root["type"] as? String == "Application" && (root["children"] as? [Any] ?? []).isEmpty
         }
+        return (hasDescendant, hasEmptyApplication)
+    }
+
+    static func containsAccessibilityDescendant(in data: Data) throws -> Bool {
+        frontmostShape(of: FBAccessibilityElementsResponse(elements: try JSONSerialization.jsonObject(with: data))).hasDescendant
+    }
+
+    static func containsEmptyApplication(in data: Data) throws -> Bool {
+        frontmostShape(of: FBAccessibilityElementsResponse(elements: try JSONSerialization.jsonObject(with: data))).hasEmptyApplication
     }
 
     static func isTransientPointFallback(in data: Data, at point: AccessibilityPoint) throws -> Bool {
